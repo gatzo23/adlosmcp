@@ -78,7 +78,7 @@ class AppConfig:
 
     @property
     def server_url(self) -> str:
-        url = self.get("ADLOS_SERVER_URL", "https://pb.adlos.de")
+        url = self.get("ADLOS_SERVER_URL", "https://your-pocketbase.example.com")
         if not url.startswith("http://") and not url.startswith("https://"):
             url = f"https://{url}"
         return url.rstrip("/")
