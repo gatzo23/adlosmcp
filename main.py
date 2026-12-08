@@ -4,20 +4,47 @@
 import sys
 import signal
 import logging
+from logging.handlers import RotatingFileHandler
 import asyncio
 import argparse
 
-from src.config import config, derive_host_bot_id, load_paired_users
+from src.config import config, LOG_FILE, derive_host_bot_id, load_paired_users
 from src.adlos_bridge import AdlosBridge, generate_pairing_qr
 from src.web_ui import WebDashboard, save_known_host
 
 
 def setup_logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    level = getattr(logging, config.log_level, logging.INFO)
+    fmt = logging.Formatter(
+        fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+
+    root = logging.getLogger()
+    root.setLevel(level)
+    root.handlers.clear()
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(level)
+    console_handler.setFormatter(fmt)
+    root.addHandler(console_handler)
+
+    try:
+        file_handler = RotatingFileHandler(
+            LOG_FILE,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(level)
+        file_handler.setFormatter(fmt)
+        root.addHandler(file_handler)
+    except Exception as err:
+        root.warning("Could not initialize file logging at %s: %s", LOG_FILE, err)
+
+    # Keep noisy third-party loggers readable
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 async def run_adlos_daemon() -> None:
@@ -32,6 +59,7 @@ async def run_adlos_daemon() -> None:
     print(f"• Gekoppelte User  : {len(paired)} ({', '.join(u.get('name', k) for k, u in paired.items()) or 'noch keine'})")
     print(f"• QR-Web-Dashboard : http://localhost:{config.web_port}")
     print(f"• QR-Code Bild     : {qr_path}")
+    print(f"• Log-Datei        : {LOG_FILE} (Level: {config.log_level})")
     print("=" * 72)
     print("\n📱 Scanne diesen QR-Code in der Adlos-App oder öffne http://localhost:" + str(config.web_port) + ":\n")
     print(ascii_qr)

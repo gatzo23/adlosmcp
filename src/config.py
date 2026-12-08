@@ -17,10 +17,13 @@ STATE_DIR = BASE_DIR / "state"
 PAIRED_USERS_FILE = STATE_DIR / "paired_users.json"
 RUNTIME_CONFIG_FILE = STATE_DIR / "runtime_config.json"
 SCREENSHOTS_DIR = BASE_DIR / "screenshots"
+LOGS_DIR = BASE_DIR / "logs"
+LOG_FILE = LOGS_DIR / "adlosmcp.log"
 
 # Ensure directories exist
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 if ENV_FILE.exists():
     load_dotenv(ENV_FILE, override=True)
@@ -147,6 +150,10 @@ class AppConfig:
     @property
     def host_user_password(self) -> str:
         return self.get("HOST_USER_PASSWORD", "")
+
+    @property
+    def log_level(self) -> str:
+        return self.get("LOG_LEVEL", "INFO").upper()
 
 
 config = AppConfig()

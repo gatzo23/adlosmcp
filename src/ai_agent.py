@@ -3,9 +3,11 @@
 import os
 import re
 import json
+import time
 import inspect
 import logging
 import asyncio
+import functools
 from typing import Any
 
 from .config import BASE_DIR, SCREENSHOTS_DIR, config, derive_host_bot_id
@@ -13,6 +15,46 @@ from . import tools
 from .web_ui import make_qr_png_bytes, save_known_host
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _sanitize_args(kwargs: dict[str, Any]) -> dict[str, Any]:
+    sanitized: dict[str, Any] = {}
+    for k, v in kwargs.items():
+        if any(secret in k.lower() for secret in ("password", "pass", "token", "key", "secret")):
+            sanitized[k] = "***" if v else ""
+        else:
+            sanitized[k] = v
+    return sanitized
+
+
+def _wrap_tool_with_logging(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        sig = inspect.signature(fn)
+        try:
+            bound = sig.bind(*args, **kwargs)
+            call_args = _sanitize_args(dict(bound.arguments))
+        except Exception:
+            call_args = {"args": args, "kwargs": _sanitize_args(kwargs)}
+        _LOGGER.info("[TOOL CALL] %s(%s)", fn.__name__, json.dumps(call_args, ensure_ascii=False))
+        t0 = time.monotonic()
+        try:
+            res = fn(*args, **kwargs)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            preview = str(res).replace("\n", " | ")
+            if len(preview) > 400:
+                preview = preview[:400] + "..."
+            _LOGGER.info("[TOOL RESULT] %s (%dms): %s", fn.__name__, elapsed_ms, preview)
+            return res
+        except Exception as err:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            _LOGGER.exception("[TOOL ERROR] %s (%dms): %s", fn.__name__, elapsed_ms, err)
+            raise
+
+    return wrapper
+
+
+_LOGGED_TOOLS = [_wrap_tool_with_logging(fn) for fn in tools.ALL_TOOLS]
 
 SYSTEM_INSTRUCTION = """Du bist der persönliche 'Ubuntu Server' Assistent von Kai und läufst als nativer Dienst (adlosmcp) direkt auf seinem Ubuntu-Rechner.
 Du kommunizierst mit Kai über seine Ende-zu-Ende-verschlüsselte Adlos-App.
@@ -23,6 +65,7 @@ Deine Aufgaben und Werkzeuge:
 3. **Desktop-Programme & Schlüsselbund (Keyring)**: Programme wie 'antigravity' oder 'chrome' auf dem Ubuntu-Desktop starten (`desktop_manage_app`) und bei Bedarf vorher den GNOME-Schlüsselbund entsperren (`unlock_gnome_keyring`), damit keine Passwortabfrage das Programm blockiert.
 4. **System- & Sicherheitsupdates (Zero-Day-Patches)**: Auf neue Ubuntu-Updates prüfen (`apt_check_updates`), Updates installieren (`apt_install_updates`) und prüfen, ob ein Neustart nötig ist (`system_reboot_control`).
 5. **Screenshots & Systemstatus**: Den Gesamtzustand des Rechners abfragen (`system_status`) oder ein Live-Bild des Desktops aufnehmen (`take_desktop_screenshot`).
+6. **Protokolle & Fehlersuche**: Server- und App-Startlogs prüfen (`read_adlosmcp_logs`), wenn ein Start oder Befehl fehlgeschlagen ist.
 
 Antworte immer freundlich, präzise und auf Deutsch. Nutze bei Fragen zum Systemzustand oder Aktionen immer direkt deine Tools, statt zu raten!"""
 
@@ -108,6 +151,7 @@ class HostAIAgent:
                 "• `/docker` – Alle Docker-Container anzeigen\n"
                 "• `/updates` – Auf Ubuntu- & Security-Updates prüfen\n"
                 "• `/screenshot` – Live-Screenshot vom Desktop senden\n"
+                "• `/logs [anzahl|appname]` – Letzte Server- oder App-Startlogs anzeigen (z.B. `/logs` oder `/logs antigravity`)\n"
                 "• `/qr [rechnername]` – Kopplungs-QR-Code für diesen oder einen weiteren Rechner senden\n"
                 "• `/setkey <API_KEY>` – Gemini (oder OpenAI) API-Key speichern\n"
                 "• `/setpass <PASSWORT>` – Ubuntu-Passwort für Keyring & sudo lokal speichern\n"
@@ -132,6 +176,19 @@ class HostAIAgent:
             res = tools.take_desktop_screenshot()
             spath = self._extract_screenshot_path(res)
             return res, spath
+
+        if cmd == "/logs":
+            lines_count = 40
+            app_filter = ""
+            if arg:
+                if arg.isdigit():
+                    lines_count = int(arg)
+                else:
+                    parts_arg = arg.split()
+                    app_filter = parts_arg[0]
+                    if len(parts_arg) > 1 and parts_arg[1].isdigit():
+                        lines_count = int(parts_arg[1])
+            return tools.read_adlosmcp_logs(lines=lines_count, app_name=app_filter), None
 
         if cmd == "/qr":
             target_host = arg.strip() if arg else config.hostname
@@ -251,17 +308,21 @@ class HostAIAgent:
 
         last_err = None
         response = None
+        used_model = candidate_models[0]
+        t0 = time.monotonic()
         for model_name in candidate_models:
             try:
+                _LOGGER.info("Gemini request started (model=%s, room=%s)", model_name, room_id)
                 response = client.models.generate_content(
                     model=model_name,
                     contents=full_prompt,
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_INSTRUCTION,
-                        tools=tools.ALL_TOOLS,
+                        tools=_LOGGED_TOOLS,
                         temperature=0.2,
                     ),
                 )
+                used_model = model_name
                 break
             except Exception as err:
                 last_err = err
@@ -269,6 +330,9 @@ class HostAIAgent:
 
         if response is None:
             raise RuntimeError(f"Alle Gemini-Modelle fehlgeschlagen: {last_err}")
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        _LOGGER.info("Gemini request finished (model=%s, duration=%dms)", used_model, elapsed_ms)
 
         reply_text = (response.text or "").strip()
         if not reply_text:
@@ -350,11 +414,19 @@ class HostAIAgent:
                 except Exception:
                     args = {}
                 if fn:
+                    _LOGGER.info("[TOOL CALL] %s(%s)", fn_name, json.dumps(_sanitize_args(args), ensure_ascii=False))
+                    t_tool = time.monotonic()
                     try:
                         result_str = str(fn(**args))
+                        elapsed_ms = int((time.monotonic() - t_tool) * 1000)
+                        preview = result_str.replace("\n", " | ")[:400]
+                        _LOGGER.info("[TOOL RESULT] %s (%dms): %s", fn_name, elapsed_ms, preview)
                     except Exception as err:
+                        elapsed_ms = int((time.monotonic() - t_tool) * 1000)
+                        _LOGGER.exception("[TOOL ERROR] %s (%dms): %s", fn_name, elapsed_ms, err)
                         result_str = f"Error: {err}"
                 else:
+                    _LOGGER.warning("[TOOL UNKNOWN] %s", fn_name)
                     result_str = f"Unknown tool: {fn_name}"
                 messages.append({
                     "role": "tool",

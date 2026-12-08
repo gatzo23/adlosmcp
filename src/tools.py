@@ -5,13 +5,14 @@ import re
 import time
 import shutil
 import socket
+import difflib
 import logging
 import datetime
 import subprocess
 from pathlib import Path
 import psutil
 
-from .config import config, SCREENSHOTS_DIR
+from .config import config, SCREENSHOTS_DIR, LOGS_DIR, LOG_FILE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -473,39 +474,83 @@ def desktop_manage_app(
     app_key = app_name.strip().lower()
     act = action.strip().lower()
 
-    # Map known desktop apps to binaries and pgrep patterns
-    if app_key in ("antigravity", "agy"):
-        binary = "/usr/local/bin/antigravity"
-        pgrep_pattern = "/opt/antigravity/antigravity|/usr/local/bin/antigravity"
-        is_chromium = True
-        display_name = "Antigravity IDE"
-    elif app_key in ("chrome", "google-chrome", "browser"):
-        binary = "/usr/bin/google-chrome"
-        pgrep_pattern = "/opt/google/chrome/chrome|/usr/bin/google-chrome"
-        is_chromium = True
-        display_name = "Google Chrome"
-    elif app_key in ("virtualbox", "vbox"):
-        binary = "/usr/bin/virtualbox"
-        pgrep_pattern = "VirtualBox"
-        is_chromium = False
-        display_name = "VirtualBox GUI"
+    known_apps = {
+        "antigravity": {
+            "aliases": ("antigravity", "agy", "anti-gravity", "anti gravity", "antigravity ide", "antigravity-ide"),
+            "binary": "/opt/antigravity/antigravity" if os.path.exists("/opt/antigravity/antigravity") else "/usr/local/bin/antigravity",
+            "default_args": ["--no-sandbox"],
+            "pgrep_pattern": "/opt/antigravity/antigravity|/usr/local/bin/antigravity",
+            "is_chromium": True,
+            "display_name": "Antigravity IDE",
+        },
+        "chrome": {
+            "aliases": ("chrome", "google-chrome", "google chrome", "browser"),
+            "binary": "/usr/bin/google-chrome",
+            "default_args": [],
+            "pgrep_pattern": "/opt/google/chrome/chrome|/usr/bin/google-chrome",
+            "is_chromium": True,
+            "display_name": "Google Chrome",
+        },
+        "virtualbox": {
+            "aliases": ("virtualbox", "vbox", "virtual box"),
+            "binary": "/usr/bin/virtualbox",
+            "default_args": [],
+            "pgrep_pattern": "VirtualBox",
+            "is_chromium": False,
+            "display_name": "VirtualBox GUI",
+        },
+    }
+
+    alias_to_key: dict[str, str] = {}
+    for canonical, spec in known_apps.items():
+        for alias in spec["aliases"]:
+            alias_to_key[alias] = canonical
+
+    resolved_key = alias_to_key.get(app_key)
+    if not resolved_key and app_key:
+        fuzzy = difflib.get_close_matches(app_key, list(alias_to_key.keys()), n=1, cutoff=0.75)
+        if fuzzy:
+            resolved_key = alias_to_key[fuzzy[0]]
+            _LOGGER.info("desktop_manage_app: Fuzzy-Match '%s' -> '%s' (via '%s')", app_name, resolved_key, fuzzy[0])
+
+    if resolved_key:
+        spec = known_apps[resolved_key]
+        binary = spec["binary"]
+        default_args = list(spec["default_args"])
+        pgrep_pattern = spec["pgrep_pattern"]
+        is_chromium = bool(spec["is_chromium"])
+        display_name = spec["display_name"]
+        safe_log_name = resolved_key
     else:
         found = shutil.which(app_name.strip())
         if not found:
+            _LOGGER.warning("desktop_manage_app: Anwendung '%s' nicht gefunden.", app_name)
             return f"❌ Anwendung '{app_name}' wurde auf dem System nicht gefunden."
         binary = found
+        default_args = []
         pgrep_pattern = os.path.basename(found)
         is_chromium = False
         display_name = app_name.strip()
+        safe_log_name = re.sub(r"[^a-z0-9_-]", "_", app_key) or "app"
 
-    _, pgrep_out, _ = _run_cmd(["pgrep", "-af", pgrep_pattern], timeout=5)
-    # Filter out our own python process
-    my_pid = str(os.getpid())
-    running_lines = [
-        line for line in pgrep_out.splitlines()
-        if line.strip() and not line.startswith(my_pid + " ") and "adlosmcp" not in line
-    ]
+    def _find_running() -> list[str]:
+        _, pgrep_out, _ = _run_cmd(["pgrep", "-af", pgrep_pattern], timeout=5)
+        my_pid = str(os.getpid())
+        return [
+            line for line in pgrep_out.splitlines()
+            if line.strip() and not line.startswith(my_pid + " ") and "adlosmcp" not in line
+        ]
+
+    running_lines = _find_running()
     is_running = len(running_lines) > 0
+    _LOGGER.info(
+        "desktop_manage_app(app='%s' -> '%s', action='%s', running=%s, procs=%d)",
+        app_name,
+        display_name,
+        act,
+        is_running,
+        len(running_lines),
+    )
 
     if act == "status":
         if is_running:
@@ -516,11 +561,16 @@ def desktop_manage_app(
         if not is_running:
             return f"ℹ️ **{display_name}** läuft aktuell nicht."
         _run_cmd(["pkill", "-f", pgrep_pattern], timeout=10)
+        _LOGGER.info("desktop_manage_app: Sent pkill for '%s' (pattern=%s)", display_name, pgrep_pattern)
         return f"🛑 **{display_name}** wurde beendet."
 
     if act == "start":
-        if is_running and app_key in ("antigravity", "agy"):
-            return f"✅ **{display_name}** läuft bereits auf dem Desktop!"
+        if is_running and resolved_key == "antigravity":
+            return f"✅ **{display_name}** läuft bereits auf dem Desktop ({len(running_lines)} Prozess(e))!"
+
+        if not os.path.exists(binary):
+            _LOGGER.error("desktop_manage_app: Binary '%s' existiert nicht!", binary)
+            return f"❌ Binary für **{display_name}** nicht gefunden: `{binary}`"
 
         notes = []
         # Handle GNOME keyring unlocking so no password modal blocks the app
@@ -529,29 +579,98 @@ def desktop_manage_app(
                 unlock_res = unlock_gnome_keyring(config.host_user_password)
                 notes.append(unlock_res)
 
-        cmd = [binary]
+        cmd = [binary] + default_args
         if is_chromium and bypass_keyring_prompt and not config.host_user_password:
             # Prevents the modal keyring popup if no keyring password was configured
             cmd.append("--password-store=basic")
             notes.append("ℹ️ Mit `--password-store=basic` gestartet (verhindert Schlüsselbund-Passwortabfrage).")
 
         if extra_args.strip():
-            cmd.extend(extra_args.strip().split())
+            for token in extra_args.strip().split():
+                if token not in cmd:
+                    cmd.append(token)
 
         env = _get_desktop_env()
+        app_log_path = LOGS_DIR / f"app_{safe_log_name}.log"
+        _LOGGER.info(
+            "desktop_manage_app: Launching cmd=%s (DISPLAY=%s, WAYLAND_DISPLAY=%s, log=%s)",
+            cmd,
+            env.get("DISPLAY"),
+            env.get("WAYLAND_DISPLAY"),
+            app_log_path,
+        )
+
         try:
-            subprocess.Popen(
-                cmd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
+            with open(app_log_path, "ab") as log_fp:
+                header = f"\n=== Launch {datetime.datetime.now().isoformat(timespec='seconds')} | cmd={cmd} ===\n"
+                log_fp.write(header.encode("utf-8", errors="replace"))
+                log_fp.flush()
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fp,
+                    stderr=log_fp,
+                    start_new_session=True,
+                )
+
+            # Wait up to 2.5s and verify the process didn't crash immediately
+            exit_code: int | None = None
+            for _ in range(10):
+                time.sleep(0.25)
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    break
+
+            after_running = _find_running()
+            _LOGGER.info(
+                "desktop_manage_app: Post-launch check for '%s': pid=%s, exit_code=%s, matching_procs=%d",
+                display_name,
+                proc.pid,
+                exit_code,
+                len(after_running),
             )
-            time.sleep(1.5)
+
+            def _read_recent_app_log() -> str:
+                try:
+                    raw = app_log_path.read_text(encoding="utf-8", errors="replace")
+                    tail = "\n".join(raw.splitlines()[-15:]).strip()
+                    return tail[-1200:] if len(tail) > 1200 else tail
+                except Exception:
+                    return ""
+
+            if exit_code is not None and exit_code != 0:
+                err_tail = _read_recent_app_log()
+                _LOGGER.error(
+                    "desktop_manage_app: '%s' crashed immediately (exit=%s). Output:\n%s",
+                    display_name,
+                    exit_code,
+                    err_tail,
+                )
+                return (
+                    f"❌ **{display_name}** ist beim Starten sofort abgestürzt (Exit-Code `{exit_code}`).\n"
+                    f"Log (`{app_log_path.name}`):\n```\n{err_tail or '(keine Ausgabe)'}\n```"
+                )
+
+            if exit_code == 0 and not after_running:
+                err_tail = _read_recent_app_log()
+                _LOGGER.warning(
+                    "desktop_manage_app: '%s' exited with code 0 and no running process found. Output:\n%s",
+                    display_name,
+                    err_tail,
+                )
+                return (
+                    f"⚠️ **{display_name}** wurde gestartet, hat sich aber direkt wieder beendet (kein aktiver Prozess gefunden).\n"
+                    f"Log (`{app_log_path.name}`):\n```\n{err_tail or '(keine Ausgabe)'}\n```"
+                )
+
             extra_note = ("\n" + "\n".join(notes)) if notes else ""
-            return f"🚀 **{display_name}** wurde auf deinem Desktop gestartet!{extra_note}"
+            return (
+                f"🚀 **{display_name}** wurde auf deinem Desktop gestartet "
+                f"(PID `{proc.pid}`, aktive Prozesse: {len(after_running)})!{extra_note}"
+            )
         except Exception as err:
+            _LOGGER.exception("desktop_manage_app: Exception launching '%s': %s", display_name, err)
             return f"❌ Fehler beim Starten von **{display_name}**: {err}"
 
     return f"❌ Unbekannte Aktion '{action}'. Erlaubt: start, stop, status."
@@ -746,6 +865,38 @@ def systemd_manage_service(service_name: str, action: str = "status", user_servi
     return f"{icon} **systemd `{svc}` ({act}):**\n```\n{combined or 'Erfolgreich ausgeführt.'}\n```"
 
 
+def read_adlosmcp_logs(lines: int = 50, app_name: str = "") -> str:
+    """Liest die letzten Zeilen aus dem Adlos-MCP Server-Protokoll (logs/adlosmcp.log) oder einem App-Startlog (z.B. app_name='antigravity').
+
+    Args:
+        lines: Anzahl der letzten Log-Zeilen (Standard: 50, max. 200).
+        app_name: Optionaler App-Name (z.B. 'antigravity' oder 'chrome'), um deren separates Start-Log zu lesen.
+    """
+    n = max(5, min(int(lines), 200))
+    if app_name.strip():
+        safe = re.sub(r"[^a-z0-9_-]", "_", app_name.strip().lower())
+        target = LOGS_DIR / f"app_{safe}.log"
+        label = f"App-Log `{target.name}`"
+    else:
+        target = LOG_FILE
+        label = f"Server-Log `{target.name}`"
+
+    if not target.exists():
+        avail = sorted(p.name for p in LOGS_DIR.glob("*.log"))
+        return f"ℹ️ {label} existiert noch nicht. Verfügbare Logs: {', '.join(avail) or 'keine'}"
+
+    try:
+        all_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        tail = "\n".join(all_lines[-n:]).strip()
+        if not tail:
+            return f"ℹ️ {label} ist leer."
+        if len(tail) > 3500:
+            tail = tail[-3500:]
+        return f"📜 **{label} (letzte {min(n, len(all_lines))} Zeilen):**\n```\n{tail}\n```"
+    except Exception as err:
+        return f"❌ Fehler beim Lesen von {label}: {err}"
+
+
 ALL_TOOLS = [
     system_status,
     vbox_list_vms,
@@ -760,6 +911,7 @@ ALL_TOOLS = [
     apt_install_updates,
     system_reboot_control,
     systemd_manage_service,
+    read_adlosmcp_logs,
 ]
 
 TOOLS_BY_NAME = {fn.__name__: fn for fn in ALL_TOOLS}

@@ -53,6 +53,7 @@ class AdlosBridge:
         self._sse_task: asyncio.Task | None = None
         self._poll_task: asyncio.Task | None = None
         self._processed_ids: set[str] = set()
+        self._sse_connected_once: bool = False
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -163,8 +164,13 @@ class AdlosBridge:
         try:
             async with self._session.post(url, json=payload, headers=self._headers(), timeout=10) as resp:
                 if resp.status in (200, 204):
-                    _LOGGER.info("SSE subscribed to 'messages' (clientId=%s)", client_id)
+                    if not self._sse_connected_once:
+                        _LOGGER.info("SSE subscribed to 'messages' (clientId=%s)", client_id)
+                        self._sse_connected_once = True
+                    else:
+                        _LOGGER.debug("SSE re-subscribed to 'messages' (clientId=%s)", client_id)
         except Exception as err:
+            self._sse_connected_once = False
             _LOGGER.warning("Failed to subscribe SSE: %s", err)
 
     async def _poll_loop(self) -> None:
@@ -302,7 +308,14 @@ class AdlosBridge:
         room_key = uinfo.get("room_key")
 
         decrypted = decrypt_text(raw_text, room_key) if room_key else raw_text
-        _LOGGER.info("Incoming Adlos message from %s in %s: %s", user_name, room, decrypted[:80])
+        # Redact sensitive slash commands before logging
+        log_msg = decrypted
+        low_msg = decrypted.strip().lower()
+        if low_msg.startswith("/setkey ") or low_msg.startswith("/setpass "):
+            log_msg = decrypted.strip().split()[0] + " ***"
+        elif len(log_msg) > 500:
+            log_msg = log_msg[:500] + "..."
+        _LOGGER.info("Incoming Adlos message from %s in %s: %s", user_name, room, log_msg)
 
         # Ephemeral relay: delete message record immediately
         await self._delete_record(record_id)
@@ -313,6 +326,17 @@ class AdlosBridge:
 
         # Process via AI Agent & MCP Tools
         reply_text, attachment_path = await ai_agent.process_message(room, user_name, decrypted)
+
+        reply_preview = (reply_text or "").replace("\n", " | ")
+        if len(reply_preview) > 350:
+            reply_preview = reply_preview[:350] + "..."
+        _LOGGER.info(
+            "Outgoing Adlos reply to %s in %s (attachment=%s): %s",
+            user_name,
+            room,
+            os.path.basename(attachment_path) if attachment_path else "none",
+            reply_preview,
+        )
 
         if attachment_path and os.path.exists(attachment_path):
             await self.send_file(room, reply_text, attachment_path, room_key)

@@ -5,4 +5,5 @@ __pycache__/
 state/
 pairing_qr.png
 screenshots/
+logs/
 *.log

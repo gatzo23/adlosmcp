@@ -44,6 +44,7 @@ WorkingDirectory=$PROJECT_DIR
 ExecStart=$VENV_DIR/bin/python $PROJECT_DIR/main.py
 Restart=always
 RestartSec=5
+KillMode=process
 Environment=PYTHONUNBUFFERED=1
 Environment=DISPLAY=:0
 Environment=WAYLAND_DISPLAY=wayland-0
