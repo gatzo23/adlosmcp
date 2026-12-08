@@ -12,6 +12,7 @@ from typing import Any
 
 from .config import BASE_DIR, SCREENSHOTS_DIR, config, derive_host_bot_id
 from . import tools
+from .updater import APP_VERSION, check_for_update, format_update_status_line, perform_git_update
 from .web_ui import make_qr_png_bytes, save_known_host
 
 _LOGGER = logging.getLogger(__name__)
@@ -150,6 +151,7 @@ class HostAIAgent:
                 "• `/vm` – VirtualBox VMs anzeigen\n"
                 "• `/docker` – Alle Docker-Container anzeigen\n"
                 "• `/updates` – Auf Ubuntu- & Security-Updates prüfen\n"
+                "• `/update [now]` – Auf neue `adlosmcp`-Version auf GitHub prüfen (bzw. mit `now` installieren)\n"
                 "• `/screenshot` – Live-Screenshot vom Desktop senden\n"
                 "• `/logs [anzahl|appname]` – Letzte Server- oder App-Startlogs anzeigen (z.B. `/logs` oder `/logs antigravity`)\n"
                 "• `/qr [rechnername]` – Kopplungs-QR-Code für diesen oder einen weiteren Rechner senden\n"
@@ -161,7 +163,27 @@ class HostAIAgent:
             )
 
         if cmd == "/status":
-            return tools.system_status(), None
+            return f"{tools.system_status()}\n\n{format_update_status_line()}", None
+
+        if cmd == "/update":
+            if arg.lower() in ("now", "install", "apply"):
+                return perform_git_update(), None
+            info = check_for_update()
+            if info.get("status") == "update_available":
+                return (
+                    f"⬆️ **Neues adlosmcp-Update verfügbar:** `{info['latest']}` (aktuell: `v{APP_VERSION}`)\n"
+                    f"• Release: {info['url']}\n"
+                    "• Direkt aktualisieren: Sende `/update now`",
+                    None,
+                )
+            if info.get("status") == "up_to_date":
+                return f"✅ **adlosmcp `v{APP_VERSION}` ist aktuell** (neuestes Release: `{info['latest']}`).", None
+            return (
+                f"ℹ️ Aktuelle Version: `v{APP_VERSION}`. "
+                f"Aktuell noch kein neueres GitHub-Release gefunden ({info['url']}).\n"
+                "Tipp: Mit `/update now` kannst du trotzdem direkt `git pull --ff-only` ausführen.",
+                None,
+            )
 
         if cmd == "/vm":
             return tools.vbox_list_vms(), None
